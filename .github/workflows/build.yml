@@ -28,6 +28,7 @@ jobs:
 
       - name: Install Build Dependencies
         run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -exec grep -ql 'packages\.microsoft\.com' {} \; -delete
           sudo apt-get update
           sudo apt-get install -y \
               build-essential \
