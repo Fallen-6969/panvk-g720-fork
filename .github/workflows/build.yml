@@ -50,7 +50,9 @@ jobs:
 
       - name: Generate Host Tools
         run: |
-          meson setup build-host \
+          printf '[binaries]\nllvm-config = '\''/usr/bin/llvm-config-20'\''\n' > /tmp/host-llvm20.ini
+          LLVM_CONFIG=/usr/bin/llvm-config-20 meson setup build-host \
+              --native-file /tmp/host-llvm20.ini \
               -Dplatforms=[] \
               -Dgallium-drivers=[] \
               -Dvulkan-drivers=[] \
