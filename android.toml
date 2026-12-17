@@ -41,10 +41,12 @@ cpp_args = ['--sysroot=' + ndk_sysroot,
             '-include', 'fcntl.h', '-include', 'time.h', '-include', 'dlfcn.h', '-Wl,-llog', '-Wl,-lsync', '-fvisibility=default',
             '-D_LIBCPP_ABI_NAMESPACE=__1']
 c_link_args = ['--sysroot=' + ndk_sysroot, '-Wl,--allow-shlib-undefined',
+                '-Wl,-z,max-page-size=16384',
                 '-L' + working_dir / 'shims',
                 '-L' + ndk_home / 'toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux/aarch64',
                 '-llog', '-lsync']
 cpp_link_args = ['--sysroot=' + ndk_sysroot, '-Wl,--allow-shlib-undefined',
+                '-Wl,-z,max-page-size=16384',
                 '-L' + working_dir / 'shims',
                 '-L' + ndk_home / 'toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux/aarch64',
                 '-llog', '-lsync']

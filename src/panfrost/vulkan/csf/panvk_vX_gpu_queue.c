@@ -22,6 +22,7 @@
 
 #include "util/bitscan.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
 #include "vk_sync.h"
@@ -71,7 +72,7 @@
 #define KBASE_SEQNO_MARK_PRE_CALL  0x100000000000ull
 #define KBASE_SEQNO_MARK_POST_CALL 0x200000000000ull
 #define KBASE_SEQNO_MARK_POST_WAIT 0x300000000000ull
-#define KBASE_CACHELINE_SIZE 64
+#define KBASE_CACHELINE_SIZE_FALLBACK 64
 /* With firmware chunk recycling disarmed (no FRAGMENT_COMPLETED heap ops on
  * kbase), the heap only grows between renewals.  Light submissions can share
  * a heap generation, while command buffers with enough estimated tiler work
@@ -165,14 +166,36 @@ kbase_gpu_wmb(void)
 #endif
 }
 
+static inline size_t
+kbase_dcache_line_size(void)
+{
+#if defined(__aarch64__)
+   static uint32_t cached_line_size = 0;
+   uint32_t line_size = p_atomic_read(&cached_line_size);
+   if (unlikely(!line_size)) {
+      uint64_t ctr = 0;
+      __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+      size_t detected = (size_t)4 << ((ctr >> 16) & 0xf);
+      line_size = (detected >= 16 && detected <= 4096)
+                     ? (uint32_t)detected
+                     : KBASE_CACHELINE_SIZE_FALLBACK;
+      p_atomic_set(&cached_line_size, line_size);
+   }
+   return (size_t)line_size;
+#else
+   return KBASE_CACHELINE_SIZE_FALLBACK;
+#endif
+}
+
 static inline void
 kbase_cache_clean_range(const void *start, size_t size)
 {
 #if defined(__aarch64__)
-   uintptr_t ptr = (uintptr_t)start & ~(uintptr_t)(KBASE_CACHELINE_SIZE - 1);
-   uintptr_t end = ALIGN_POT((uintptr_t)start + size, KBASE_CACHELINE_SIZE);
+   const size_t line_size = kbase_dcache_line_size();
+   uintptr_t ptr = (uintptr_t)start & ~(uintptr_t)(line_size - 1);
+   uintptr_t end = ALIGN_POT((uintptr_t)start + size, line_size);
 
-   for (; ptr < end; ptr += KBASE_CACHELINE_SIZE)
+   for (; ptr < end; ptr += line_size)
       __asm__ volatile("dc cvac, %0" : : "r"(ptr) : "memory");
 #else
    (void)start;
@@ -186,10 +209,11 @@ static inline void
 kbase_cache_invalidate_range(const void *start, size_t size)
 {
 #if defined(__aarch64__)
-   uintptr_t ptr = (uintptr_t)start & ~(uintptr_t)(KBASE_CACHELINE_SIZE - 1);
-   uintptr_t end = ALIGN_POT((uintptr_t)start + size, KBASE_CACHELINE_SIZE);
+   const size_t line_size = kbase_dcache_line_size();
+   uintptr_t ptr = (uintptr_t)start & ~(uintptr_t)(line_size - 1);
+   uintptr_t end = ALIGN_POT((uintptr_t)start + size, line_size);
 
-   for (; ptr < end; ptr += KBASE_CACHELINE_SIZE)
+   for (; ptr < end; ptr += line_size)
       __asm__ volatile("dc civac, %0" : : "r"(ptr) : "memory");
 #else
    (void)start;
@@ -2311,6 +2335,11 @@ panvk_queue_submit_init(struct panvk_queue_submit *submit,
    submit->process_utrace =
       u_trace_should_process(&submit->dev->utrace.utctx) &&
       submit->phys_dev->kmod.dev->props.timestamp_frequency;
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* init_utrace() skips queue->utrace.sync on kbase queues. */
+   if (gpu_queue_uses_kbase(submit->dev))
+      submit->process_utrace = false;
+#endif
 
    submit->force_sync = PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC);
 }

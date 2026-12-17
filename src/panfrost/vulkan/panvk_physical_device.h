@@ -18,6 +18,7 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
+#include "util/simple_mtx.h"
 #include "lib/kmod/pan_kmod.h"
 
 struct pan_model;
@@ -72,6 +73,11 @@ struct panvk_physical_device {
 
       uint64_t max_supported_va;
       alignas(8) uint64_t heap_used;
+
+      simple_mtx_t budget_lock;
+      uint64_t avail_mem_cache;
+      int64_t avail_mem_cache_ns;
+      bool avail_mem_cached;
    } memory;
 
    struct vk_sync_type drm_syncobj_type;

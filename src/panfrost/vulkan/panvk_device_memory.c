@@ -125,6 +125,9 @@ panvk_AllocateMemory(VkDevice _device,
           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
+      if (can_be_exported)
+         bo_flags |= PAN_KMOD_BO_FLAG_EXPORTABLE;
+
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
                                   can_be_exported ? NULL : device->kmod.vm,
@@ -274,6 +277,13 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    }
 
    if (mem->addr.host) {
+      if ((mem->bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+          !(mem->bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT)) {
+         pan_kmod_queue_bo_map_sync(
+            mem->bo, 0, mem->addr.host, pan_kmod_bo_size(mem->bo),
+            PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
+         pan_kmod_flush_bo_map_syncs(device->kmod.dev);
+      }
       ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host,
                                             pan_kmod_bo_size(mem->bo));
       assert(!ret);

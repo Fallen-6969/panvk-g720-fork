@@ -16,12 +16,14 @@
 
 struct panvk_bo_pool {
    struct list_head free_bos;
+   unsigned free_count;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
+   bo_pool->free_count = 0;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);

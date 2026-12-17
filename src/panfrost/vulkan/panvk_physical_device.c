@@ -511,9 +511,25 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
-   const uint64_t heap_size =
+   const uint64_t request_va =
+      PANVK_DEBUG(NO_EXTENDED_VA_RANGE) ? 1ull << 32 : 1ull << 48;
+   device->memory.max_supported_va =
+      pan_clamp_to_usable_va_range(device->kmod.dev, request_va);
+
+   struct pan_kmod_va_range user_va_range =
+      pan_kmod_dev_query_user_va_range(device->kmod.dev);
+   uint64_t usable_va = device->memory.max_supported_va > user_va_range.start
+                             ? device->memory.max_supported_va - user_va_range.start
+                             : user_va_range.size;
+   usable_va = ROUND_DOWN_TO(usable_va, 1ull << 20);
+
+   uint64_t heap_size =
       os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
                            &instance->drirc.misc.heap_memory_percent);
+   if (!heap_size)
+      heap_size = 1ull << 30;
+   if (usable_va)
+      heap_size = MIN2(heap_size, usable_va);
 
    device->memory.heap_count = 1;
    device->memory.heaps[0] = (VkMemoryHeap){
@@ -585,11 +601,6 @@ get_device_heaps(struct panvk_physical_device *device,
       device->memory.types[host_coherent_not_cached_idx] =
          host_cached_not_coherent_type;
    }
-
-   const uint64_t request_va =
-      PANVK_DEBUG(NO_EXTENDED_VA_RANGE) ? 1ull << 32 : 1ull << 48;
-   device->memory.max_supported_va =
-      pan_clamp_to_usable_va_range(device->kmod.dev, request_va);
 
    return VK_SUCCESS;
 }
@@ -1128,6 +1139,8 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
 
    free_disk_cache(device);
 
+   simple_mtx_destroy(&device->memory.budget_lock);
+
    pan_kmod_dev_destroy(device->kmod.dev);
 
    vk_physical_device_finish(&device->vk);
@@ -1172,6 +1185,8 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    result = create_kmod_dev(device, instance, drm_device);
    if (result != VK_SUCCESS)
       return result;
+
+   simple_mtx_init(&device->memory.budget_lock, mtx_plain);
 
    unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
 
@@ -1301,6 +1316,8 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
    result = create_kmod_dev_kbase(device, instance, path);
    if (result != VK_SUCCESS)
       return result;
+
+   simple_mtx_init(&device->memory.budget_lock, mtx_plain);
 
    unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
 
@@ -1555,9 +1572,35 @@ panvk_GetPhysicalDeviceMemoryProperties2(
           */
          p->heapUsage[0] = used;
 
-         /* Set the budget at 90% of available to avoid thrashing */
-         p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
-            &physical_device->vk, 0.9f, heap_size, used);
+         /* Set the budget at 90% of available to avoid thrashing, caching
+          * the /proc/meminfo query for 1 second to avoid repeated syscalls. */
+         uint64_t avail_mem = 0;
+         bool have_avail_mem = false;
+         int64_t now_ns = os_time_get_nano();
+
+         simple_mtx_lock(&physical_device->memory.budget_lock);
+         if (!physical_device->memory.avail_mem_cached ||
+             now_ns - physical_device->memory.avail_mem_cache_ns >=
+                1000000000ll) {
+            uint64_t queried_mem = 0;
+            if (os_get_available_system_memory(&queried_mem)) {
+               physical_device->memory.avail_mem_cache = queried_mem;
+               physical_device->memory.avail_mem_cache_ns = now_ns;
+               physical_device->memory.avail_mem_cached = true;
+            }
+         }
+         if (physical_device->memory.avail_mem_cached) {
+            avail_mem = physical_device->memory.avail_mem_cache;
+            have_avail_mem = true;
+         }
+         simple_mtx_unlock(&physical_device->memory.budget_lock);
+
+         p->heapBudget[0] =
+            have_avail_mem
+               ? vk_physical_device_heap_budget(avail_mem, 0.9f, heap_size,
+                                                used)
+               : vk_physical_device_heap_budget_from_system(
+                    &physical_device->vk, 0.9f, heap_size, used);
 
          /* From the Vulkan 1.3.278 spec:
           *

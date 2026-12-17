@@ -147,8 +147,12 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    if (!tsd.gpu)
       return tsd.gpu;
 
+   unsigned tls_size = cs->info.tls_size;
+   if (tls_size && phys_dev->kbase_node_path[0])
+      tls_size = MAX2(tls_size, 4096);
+
    struct pan_tls_info tlsinfo = {
-      .tls.size = cs->info.tls_size,
+      .tls.size = tls_size,
       .wls.size = cs->info.wls_size,
    };
 
@@ -174,7 +178,7 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    }
 
    cmdbuf->state.tls.info.tls.size =
-      MAX2(cs->info.tls_size, cmdbuf->state.tls.info.tls.size);
+      MAX2(tls_size, cmdbuf->state.tls.info.tls.size);
 
    if (!cmdbuf->state.tls.desc.gpu) {
       cmdbuf->state.tls.desc = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);

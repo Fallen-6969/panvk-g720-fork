@@ -137,6 +137,9 @@ enum pan_kmod_bo_flags {
 
    /* kbase CSF event memory monitored for cross-CSG synchronization. */
    PAN_KMOD_BO_FLAG_CSF_EVENT = BITFIELD_BIT(8),
+
+   /* Buffer object may be exported for WSI or inter-process sharing. */
+   PAN_KMOD_BO_FLAG_EXPORTABLE = BITFIELD_BIT(9),
 };
 
 /* Allowed group priority flags. */

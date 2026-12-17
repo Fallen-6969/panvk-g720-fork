@@ -106,6 +106,12 @@ struct kbase_kmod_dev {
    /* Android dma-heap used for BOs which need to be shared with WSI. */
    int dma_heap_fd;
 
+   /* Set when KBASE_IOCTL_MEM_ALLOC_EX is supported by the kbase kernel. */
+   bool has_mem_alloc_ex;
+
+   /* Set when KBASE_IOCTL_GET_CPU_GPU_TIMEINFO matches CNTVCT_EL0. */
+   bool timestamp_is_cntvct;
+
    /* Set when the CSF notification stream reports a queue-group error.
     * Vulkan queue status queries use this latch instead of invalidating and
     * reading every GPU subqueue context on every submission. */
@@ -403,7 +409,8 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
                                 PAN_KMOD_BO_FLAG_NO_MMAP |
                                 PAN_KMOD_BO_FLAG_WB_MMAP |
                                 PAN_KMOD_BO_FLAG_GPU_UNCACHED |
-                                PAN_KMOD_BO_FLAG_CSF_EVENT;
+                                PAN_KMOD_BO_FLAG_CSF_EVENT |
+                                PAN_KMOD_BO_FLAG_EXPORTABLE;
 }
 
 /* -------------------------------------------------------------------------
@@ -835,6 +842,20 @@ kbase_kmod_csf_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns)
 }
 
 static int
+kbase_kcpu_enqueue_one(int fd, struct kbase_ioctl_kcpu_queue_enqueue *enqueue)
+{
+   for (unsigned attempt = 0; attempt < 100; attempt++) {
+      if (ioctl(fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, enqueue) == 0)
+         return 0;
+      if (errno != EBUSY && errno != EAGAIN && errno != EINTR)
+         return -1;
+      if (errno != EINTR)
+         usleep(100);
+   }
+   return -1;
+}
+
+static int
 kbase_kcpu_poll_fence(int fd, int64_t timeout_ns)
 {
    struct pollfd pfd = {
@@ -968,7 +989,7 @@ kbase_kmod_csf_export_signaled_sync_file(struct pan_kmod_dev *dev,
          .id = create.id,
       };
 
-      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue) ||
+      if (kbase_kcpu_enqueue_one(dev->fd, &enqueue) ||
           fence.basep.fd < 0) {
          int err = errno ? errno : EIO;
          if (fence.basep.fd >= 0) {
@@ -1028,32 +1049,60 @@ kbase_kmod_csf_export_sync_file(struct pan_kmod_dev *dev,
    if (!kbase_dev->is_csf) { errno = ENOTSUP; return -1; }
    if (!wait_count) return 0;
    if (!waits || wait_count > KBASE_KMOD_CQS_MAX_WAITS) { errno = EINVAL; return -1; }
-   struct base_cqs_wait_operation_info *objs = calloc(wait_count, sizeof(*objs));
-   struct kbase_kmod_sync_export *token = calloc(1, sizeof(*token));
-   if (!objs || !token) { free(objs); free(token); errno = ENOMEM; return -1; }
    for (uint32_t i = 0; i < wait_count; i++) {
-      if (waits[i].addr & 15) { free(objs); free(token); errno = EINVAL; return -1; }
-      objs[i] = (struct base_cqs_wait_operation_info){ .addr=waits[i].addr, .val=waits[i].target_minus_one, .operation=BASEP_CQS_WAIT_OPERATION_GT, .data_type=BASEP_CQS_DATA_TYPE_U64 };
+      if (waits[i].addr & 15) { errno = EINVAL; return -1; }
    }
+   struct kbase_kmod_sync_export *token = calloc(1, sizeof(*token));
+   if (!token) { errno = ENOMEM; return -1; }
    struct base_fence fence = { .basep = { .fd=-1, .stream_fd=-1 } };
-   struct base_kcpu_command wait_cmd = { .type=BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION, .info.cqs_wait_operation={ .objs=(uintptr_t)objs, .nr_objs=wait_count } };
    struct base_kcpu_command fence_cmd = { .type=BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL, .info.fence={ .fence=(uintptr_t)&fence } };
    simple_mtx_lock(&kbase_dev->sync_exports.lock);
    kbase_sync_export_reap_locked(kbase_dev);
    struct kbase_ioctl_kcpu_queue_new create = {0};
-   if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &create)) { int e=errno;simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(objs);free(token);errno=e;return -1; }
+   if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &create)) { int e=errno;simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(token);errno=e;return -1; }
    token->id=create.id;token->tracker_fd=-1;
-   struct kbase_ioctl_kcpu_queue_enqueue ew={ .addr=(uintptr_t)&wait_cmd,.nr_commands=1,.id=create.id };
+   /* Mali r44p1+ kernels have a stack/dump overflow in
+    * kbasep_csf_sync_kcpu_dump_locked when a single CQS_WAIT_OPERATION
+    * carries multiple objects; enqueue one 1-object wait per target. */
+   for (uint32_t i = 0; i < wait_count; i++) {
+      struct base_cqs_wait_operation_info obj = {
+         .addr = waits[i].addr,
+         .val = waits[i].target_minus_one,
+         .operation = BASEP_CQS_WAIT_OPERATION_GT,
+         .data_type = BASEP_CQS_DATA_TYPE_U64,
+      };
+      struct base_kcpu_command wait_cmd = {
+         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
+         .info.cqs_wait_operation = { .objs = (uintptr_t)&obj, .nr_objs = 1 },
+      };
+      struct kbase_ioctl_kcpu_queue_enqueue ew = {
+         .addr = (uintptr_t)&wait_cmd,
+         .nr_commands = 1,
+         .id = create.id,
+      };
+      if (kbase_kcpu_enqueue_one(dev->fd, &ew)) {
+         int e = errno;
+         if (i == 0) {
+            kbase_sync_export_delete_queue(kbase_dev, create.id);
+            free(token);
+         } else {
+            token->next = kbase_dev->sync_exports.head;
+            kbase_dev->sync_exports.head = token;
+         }
+         simple_mtx_unlock(&kbase_dev->sync_exports.lock);
+         errno = e;
+         return -1;
+      }
+   }
    struct kbase_ioctl_kcpu_queue_enqueue ef={ .addr=(uintptr_t)&fence_cmd,.nr_commands=1,.id=create.id };
-   if (ioctl(dev->fd,KBASE_IOCTL_KCPU_QUEUE_ENQUEUE,&ew)) { int e=errno;kbase_sync_export_delete_queue(kbase_dev,create.id);simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(objs);free(token);errno=e;return -1; }
-   if (ioctl(dev->fd,KBASE_IOCTL_KCPU_QUEUE_ENQUEUE,&ef) || fence.basep.fd < 0) {
-      int e=errno?errno:EIO;if(fence.basep.fd>=0)close(fence.basep.fd);token->next=kbase_dev->sync_exports.head;kbase_dev->sync_exports.head=token;simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(objs);errno=e;return -1;
+   if (kbase_kcpu_enqueue_one(dev->fd, &ef) || fence.basep.fd < 0) {
+      int e=errno?errno:EIO;if(fence.basep.fd>=0)close(fence.basep.fd);token->next=kbase_dev->sync_exports.head;kbase_dev->sync_exports.head=token;simple_mtx_unlock(&kbase_dev->sync_exports.lock);errno=e;return -1;
    }
    token->tracker_fd=fence.basep.fd;token->next=kbase_dev->sync_exports.head;kbase_dev->sync_exports.head=token;
    int caller_fd=fcntl(token->tracker_fd,F_DUPFD_CLOEXEC,0);
-   if(caller_fd<0){int e=errno;simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(objs);errno=e;return -1;}
+   if(caller_fd<0){int e=errno;simple_mtx_unlock(&kbase_dev->sync_exports.lock);errno=e;return -1;}
    *sync_file=caller_fd;mesa_logd("kbase: sync export queue %u waits %u tracker %d caller %d",token->id,wait_count,token->tracker_fd,caller_fd);
-   simple_mtx_unlock(&kbase_dev->sync_exports.lock);free(objs);return 0;
+   simple_mtx_unlock(&kbase_dev->sync_exports.lock);return 0;
 }
 
 int
@@ -1153,8 +1202,8 @@ kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
    /* The public ioctl envelope has a command count, but shipping kbase
     * implementations require exactly one command per enqueue.  Put the
     * fence behind the CQS wait with a second ioctl. */
-   if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue_wait) ||
-       ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue_fence) ||
+   if (kbase_kcpu_enqueue_one(dev->fd, &enqueue_wait) ||
+       kbase_kcpu_enqueue_one(dev->fd, &enqueue_fence) ||
        fence.basep.fd < 0) {
       mesa_logd("kbase: KCPU CQS wait unavailable: %s",
                 fence.basep.fd < 0 && errno == 0 ? "no sync fence" :
@@ -1454,6 +1503,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
                      &kbase_kmod_ops, allocator);
 
    kbase_dev->is_csf = is_csf;
+   kbase_dev->has_mem_alloc_ex =
+      is_csf && pan_kmod_driver_version_at_least(&kbase_drv, 1, 9);
    kbase_dev->tracking_page = tracking_page;
    kbase_dev->next_handle = 1;
    kbase_dev->dma_heap_fd = -1;
@@ -1493,6 +1544,40 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
 
    kbase_dev_query_props(kbase_dev, props_buf, props_size);
    free(props_buf);
+
+#if defined(__aarch64__)
+   {
+      uint64_t cntfrq = 0;
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+      if (cntfrq > 0) {
+         bool ok = true;
+         for (int i = 0; i < 2; i++) {
+            uint64_t before = 0, after = 0;
+            __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(before) :: "memory");
+            union kbase_ioctl_get_cpu_gpu_timeinfo req = {
+               .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
+            };
+            if (ioctl(fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &req) != 0) {
+               ok = false;
+               break;
+            }
+            __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(after) :: "memory");
+            if (req.out.timestamp < before || req.out.timestamp > after) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok) {
+            kbase_dev->timestamp_is_cntvct = true;
+            kbase_dev->base.props.timestamp_frequency = cntfrq;
+            kbase_dev->base.props.timestamp_cycles_to_ns_factor =
+               1000000000.0 / (double)cntfrq;
+            mesa_logd("kbase: CNTVCT_EL0 timestamps verified (%" PRIu64 " Hz)",
+                      cntfrq);
+         }
+      }
+   }
+#endif
 
    const char *dma_heap = getenv("PANVK_KBASE_DMA_HEAP");
    if (!dma_heap || !dma_heap[0])
@@ -1730,7 +1815,8 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
 
    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm, bo_size, flags,
                     handle);
-   mesa_logi("kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
+   mesa_logd("kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%" PRIu64 ", handle=%u",
+             kbase_bo->dmabuf_fd, bo_size, handle);
    return &kbase_bo->base;
 
 err_unmap_gpu:
@@ -1769,6 +1855,55 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
    return bo;
 }
 
+static int
+kbase_mem_alloc_ioctl(struct kbase_kmod_dev *kbase_dev, uint64_t va_pages,
+                      uint64_t commit_pages, uint64_t extension,
+                      uint64_t *flags_inout, uint64_t *gpu_va_out)
+{
+   struct pan_kmod_dev *dev = &kbase_dev->base;
+
+   if (kbase_dev->has_mem_alloc_ex) {
+      union kbase_ioctl_mem_alloc_ex req = {
+         .in = {
+            .va_pages = va_pages,
+            .commit_pages = commit_pages,
+            .extension = extension,
+            .flags = *flags_inout,
+         },
+      };
+
+      if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req) == 0) {
+         *flags_inout = req.out.flags;
+         *gpu_va_out = req.out.gpu_va;
+         return 0;
+      }
+
+      if (errno != ENOTTY && errno != ENOSYS)
+         return -1;
+
+      /* Some kernels advertise uAPI >= 1.9 without wiring MEM_ALLOC_EX;
+       * remember that and fall back to legacy MEM_ALLOC. */
+      kbase_dev->has_mem_alloc_ex = false;
+   }
+
+   union kbase_ioctl_mem_alloc req = {
+      .in = {
+         .va_pages = va_pages,
+         .commit_pages = commit_pages,
+         .extension = extension,
+         .flags = *flags_inout,
+      },
+   };
+
+   if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req) == 0) {
+      *flags_inout = req.out.flags;
+      *gpu_va_out = req.out.gpu_va;
+      return 0;
+   }
+
+   return -1;
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
                     struct pan_kmod_vm *exclusive_vm, uint64_t size,
@@ -1777,10 +1912,15 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    struct kbase_kmod_dev *kbase_dev =
       container_of(dev, struct kbase_kmod_dev, base);
 
+   /* Only route explicitly exportable shareable/WSI BOs through dma-heap;
+    * internal allocations (including unmapped dummy BOs) stay on native
+    * kbase memory. */
    if (!exclusive_vm && kbase_dev->dma_heap_fd >= 0 &&
+       (kmod_flags & PAN_KMOD_BO_FLAG_EXPORTABLE) &&
        !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
                        PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
-                       PAN_KMOD_BO_FLAG_CSF_EVENT)))
+                       PAN_KMOD_BO_FLAG_CSF_EVENT |
+                       PAN_KMOD_BO_FLAG_NO_MMAP)))
       return kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
 
    const uint64_t page_size = 4096;
@@ -1798,7 +1938,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    uint64_t commit_pages = va_pages;
    uint64_t extension = 0;
    uint64_t alloc_flags = to_kbase_mem_flags(kmod_flags);
-   uint64_t alloc_gpu_va;
+   uint64_t alloc_gpu_va = 0;
 
    if (kmod_flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
       /* Growable region: nothing committed up-front, grown in 2 MB
@@ -1807,45 +1947,23 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
       extension = (2 * 1024 * 1024) / page_size;
    }
 
-   if (kbase_dev->is_csf &&
-       pan_kmod_driver_version_at_least(&dev->driver, 1, 9)) {
-      /* Match current Arm userspace on modern CSF kernels.  Besides keeping
-       * the allocation ABI aligned with kbase, this leaves room for fixed-VA
-       * and future allocation parameters without another backend split. */
-      union kbase_ioctl_mem_alloc_ex req = {
-         .in = {
-            .va_pages = va_pages,
-            .commit_pages = commit_pages,
-            .extension = extension,
-            .flags = alloc_flags,
-         },
-      };
-
-      if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
-         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC_EX failed: %s",
+   if (kbase_mem_alloc_ioctl(kbase_dev, va_pages, commit_pages, extension,
+                             &alloc_flags, &alloc_gpu_va)) {
+      if (errno == ENOMEM &&
+          BASE_MEM_GROUP_ID_GET(alloc_flags) != BASE_MEM_GROUP_DEFAULT) {
+         alloc_flags = (alloc_flags & ~BASE_MEM_GROUP_ID_MASK) |
+                       BASE_MEM_GROUP_ID_SET(BASE_MEM_GROUP_DEFAULT);
+         if (kbase_mem_alloc_ioctl(kbase_dev, va_pages, commit_pages,
+                                   extension, &alloc_flags, &alloc_gpu_va)) {
+            mesa_loge("kbase: kbase memory allocation (group-0 fallback) failed: %s",
+                      strerror(errno));
+            goto err_free_bo;
+         }
+      } else {
+         mesa_loge("kbase: kbase memory allocation failed: %s",
                    strerror(errno));
          goto err_free_bo;
       }
-
-      alloc_flags = req.out.flags;
-      alloc_gpu_va = req.out.gpu_va;
-   } else {
-      union kbase_ioctl_mem_alloc req = {
-         .in = {
-            .va_pages = va_pages,
-            .commit_pages = commit_pages,
-            .extension = extension,
-            .flags = alloc_flags,
-         },
-      };
-
-      if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
-         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC failed: %s", strerror(errno));
-         goto err_free_bo;
-      }
-
-      alloc_flags = req.out.flags;
-      alloc_gpu_va = req.out.gpu_va;
    }
 
    kbase_bo->same_va = (alloc_flags & BASE_MEM_SAME_VA) != 0;
@@ -2024,10 +2142,17 @@ kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
       struct kbase_kmod_bo *kbase_bo =
          container_of(sync->bo, struct kbase_kmod_bo, base);
 
+      if (!kbase_bo->cpu_ptr || sync->start >= sync->bo->size)
+         continue;
+
+      uint64_t sync_size = MIN2(sync->size, sync->bo->size - sync->start);
+      if (!sync_size)
+         continue;
+
       struct kbase_ioctl_mem_sync req = {
          .handle = kbase_bo->gpu_va,
          .user_addr = (uintptr_t)kbase_bo->cpu_ptr + sync->start,
-         .size = sync->size,
+         .size = sync_size,
          .type = sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH
                     ? BASE_SYNCSET_OP_MSYNC
                     : BASE_SYNCSET_OP_CSYNC,
@@ -2144,6 +2269,16 @@ kbase_kmod_vm_query_state(struct pan_kmod_vm *vm)
 static uint64_t
 kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
 {
+#if defined(__aarch64__)
+   const struct kbase_kmod_dev *kbase_dev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   if (kbase_dev->timestamp_is_cntvct) {
+      uint64_t cntvct = 0;
+      __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cntvct) :: "memory");
+      return cntvct;
+   }
+#endif
+
    union kbase_ioctl_get_cpu_gpu_timeinfo req = {
       .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
    };

@@ -10,6 +10,9 @@
 
 #include "kmod/pan_kmod.h"
 
+#define PANVK_BO_POOL_MAX_FREE_BOS     512
+#define PANVK_BO_POOL_MAX_FREE_BIG_BOS 16
+
 void
 panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
 {
@@ -18,6 +21,7 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
       list_del(&bo->node);
       panvk_priv_bo_unref(bo);
    }
+   bo_pool->free_count = 0;
 }
 
 /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
@@ -41,23 +45,33 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
                             panvk_get_gpu_page_size(pool->dev));
    struct panvk_priv_bo *bo = NULL;
 
-   /* If there's a free BO in our BO pool, let's pick it. */
+   /* Reuse the most recently freed slab first (LIFO) for warm CPU cache
+    * locality, and best-fit for oversized TLS slabs. */
    if (pool->bo_pool && bo_sz == pool->base.slab_size &&
        !list_is_empty(&pool->bo_pool->free_bos)) {
       bo =
-         list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
+         list_last_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
       list_del(&bo->node);
+      assert(pool->bo_pool->free_count > 0);
+      pool->bo_pool->free_count--;
    } else {
       if (pool->big_bo_pool) {
+         size_t best_sz = SIZE_MAX;
          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
                                   &pool->big_bo_pool->free_bos, node) {
             const size_t picked_bo_sz = pan_kmod_bo_size(pooled_bo->bo);
-            /* check if we have any sufficient match */
-            if (picked_bo_sz >= bo_sz) {
+            /* check if we have any sufficient match, preferring smallest fit */
+            if (picked_bo_sz >= bo_sz && picked_bo_sz < best_sz) {
                bo = pooled_bo;
-               list_del(&bo->node);
-               break;
+               best_sz = picked_bo_sz;
+               if (picked_bo_sz == bo_sz)
+                  break;
             }
+         }
+         if (bo != NULL) {
+            list_del(&bo->node);
+            assert(pool->big_bo_pool->free_count > 0);
+            pool->big_bo_pool->free_count--;
          }
       }
 
@@ -213,34 +227,35 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
       panvk_pool_alloc_backing(pool, pool->base.slab_size);
 }
 
+static void
+panvk_pool_return_bos(struct list_head *bos, struct panvk_bo_pool *bo_pool,
+                      unsigned max_free)
+{
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+      list_del(&bo->node);
+      if (bo_pool && bo_pool->free_count < max_free) {
+         list_addtail(&bo->node, &bo_pool->free_bos);
+         bo_pool->free_count++;
+      } else {
+         panvk_priv_bo_unref(bo);
+      }
+   }
+}
+
 void
 panvk_pool_reset(struct panvk_pool *pool)
 {
-   if (pool->bo_pool) {
-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
-      list_inithead(&pool->bos);
-   } else {
-      list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
-         list_del(&bo->node);
-         panvk_priv_bo_unref(bo);
-      }
-   }
-
-   if (pool->big_bo_pool) {
-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
-      list_inithead(&pool->big_bos);
-   } else {
-      list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {
-         list_del(&bo->node);
-         panvk_priv_bo_unref(bo);
-      }
-   }
+   panvk_pool_return_bos(&pool->bos, pool->bo_pool,
+                         PANVK_BO_POOL_MAX_FREE_BOS);
+   panvk_pool_return_bos(&pool->big_bos, pool->big_bo_pool,
+                         PANVK_BO_POOL_MAX_FREE_BIG_BOS);
 
    if (!pool->props.owns_bos)
       panvk_priv_bo_unref(pool->transient_bo);
 
    pool->bo_count = 0;
    pool->transient_bo = NULL;
+   pool->transient_offset = 0;
 }
 
 void

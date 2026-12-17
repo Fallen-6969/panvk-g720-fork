@@ -76,9 +76,15 @@ jobs:
           export MESON_WORKING_DIR="$GITHUB_WORKSPACE"
           envsubst < android.toml > android-cross.txt
 
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.build-type }}" = "release" ]; then
+            EXTRA_FLAGS="-Doptimization=3 -Dstrip=true"
+          fi
+
           meson setup build --reconfigure \
               --cross-file android-cross.txt \
               -Dbuildtype=${{ matrix.build-type }} \
+              $EXTRA_FLAGS \
               -Dplatforms=android,x11 \
               -Dandroid-stub=true \
               -Dandroid-libbacktrace=disabled \
@@ -102,6 +108,10 @@ jobs:
       - name: Compile Project
         run: |
           meson compile -C build
+          if [ "${{ matrix.build-type }}" = "release" ]; then
+            "${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+              --strip-unneeded build/src/panfrost/vulkan/libvulkan_panfrost.so
+          fi
 
       - name: Upload Vulkan Wrapper Artifact
         uses: actions/upload-artifact@v4

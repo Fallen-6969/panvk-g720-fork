@@ -90,6 +90,10 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
    unsigned core_id_range = pan_query_core_id_range(&phys_dev->kmod.dev->props);
 
    if (cmdbuf->state.tls.info.tls.size) {
+      if (phys_dev->kbase_node_path[0])
+         cmdbuf->state.tls.info.tls.size =
+            MAX2(cmdbuf->state.tls.info.tls.size, 4096);
+
       unsigned thread_tls_alloc =
          pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
       unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
