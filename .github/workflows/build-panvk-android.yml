@@ -1,0 +1,97 @@
+name: Build PanVK Android (NDK r28c)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Driver profile for build-android.sh"
+        default: "g615-v11-csf"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip zip pkg-config ninja-build cmake \
+            libdrm-dev glslang-tools libclang-dev clang \
+            python3-mako python3-yaml
+
+      - name: Install Rust and bindgen
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install bindgen-cli
+        run: |
+          cargo install --locked bindgen-cli
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          bindgen --version
+
+      - name: Cache and install Android NDK r28c
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ndk-cache
+          key: ndk-r28c-linux-x86_64
+      - name: Unpack NDK r28c
+        run: |
+          NDK_DIR="$RUNNER_TEMP/android-ndk-r28c"
+          if [ ! -d "$NDK_DIR/toolchains/llvm" ]; then
+            ZIP="/tmp/ndk-cache/android-ndk-r28c-linux.zip"
+            if [ ! -f "$ZIP" ]; then
+              mkdir -p /tmp/ndk-cache
+              curl -fsSL -o "$ZIP" \
+                https://dl.google.com/android/repository/android-ndk-r28c-linux.zip
+            fi
+            unzip -q "$ZIP" -d "$RUNNER_TEMP"
+          fi
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Build libvulkan_panfrost.so
+        env:
+          MESA: ${{ github.workspace }}/work/mesa-27
+          BDIR: ${{ github.workspace }}/build/android-bionic-27
+          DDIR: ${{ github.workspace }}/dist/android-27
+        run: |
+          chmod +x ./scripts/build-android.sh
+          ./scripts/build-android.sh --profile "${{ inputs.profile }}" --ndk "$ANDROID_NDK"
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d \
+            "$DDIR/libvulkan_panfrost.so" | grep NEEDED
+
+      - name: Package Adrenotools zip
+        run: |
+          PKG_DIR="$RUNNER_TEMP/adrenotools-pkg"
+          mkdir -p "$PKG_DIR"
+          cp "$GITHUB_WORKSPACE/dist/android-27/libvulkan_panfrost.so" "$PKG_DIR/"
+          cat > "$PKG_DIR/meta.json" <<'JSON'
+          {
+            "schemaVersion": 1,
+            "name": "Mesa-PanVK-27.0.0-MTK-SwapchainFix",
+            "description": "Mesa 27.0.0-devel (panvk-kbase) CI build with NDK r28c, rustc, and bindgen",
+            "author": "fallen",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "27.0.0-ci",
+            "minApi": 29,
+            "libraryName": "libvulkan_panfrost.so"
+          }
+          JSON
+          (cd "$PKG_DIR" && zip -j "$GITHUB_WORKSPACE/Mesa-PanVK-27.0.0-MTK-SwapchainFix.zip" meta.json libvulkan_panfrost.so)
+
+      - name: Upload driver zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mesa-PanVK-27.0.0-MTK-SwapchainFix
+          path: Mesa-PanVK-27.0.0-MTK-SwapchainFix.zip
+          if-no-files-found: error
