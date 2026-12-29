@@ -1,0 +1,14 @@
+- name: Build libvulkan_panfrost.so
+    working-directory: ${{ github.workspace }}/panvk-g720-fork
+    env:
+      MESA: ${{ github.workspace }}/panvk-g720-fork/work/mesa-27
+      BDIR: ${{ github.workspace }}/panvk-g720-fork/build/android-bionic-27
+      DDIR: ${{ github.workspace }}/panvk-g720-fork/dist/android-27
+    run: |
+      pwd
+      ls -la
+      find . -maxdepth 3 -name "build-android.sh"
+      chmod +x ./scripts/build-android.sh
+      ./scripts/build-android.sh --profile "mali g720" --ndk "$ANDROID_NDK"
+      "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d \
+        "$DDIR/libvulkan_panfrost.so" | grep NEEDED
